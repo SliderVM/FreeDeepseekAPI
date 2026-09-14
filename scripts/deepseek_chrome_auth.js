@@ -185,6 +185,25 @@ function resolveChromePath() {
         }
     }
 
+    // Linux distributions commonly install Chromium/Chrome on PATH rather than
+    // in Puppeteer's cache. Resolve it here so CHROME_PATH is not mandatory.
+    if (process.platform === 'linux') {
+        for (const command of [
+            'chromium',
+            'chromium-browser',
+            'google-chrome',
+            'google-chrome-stable',
+        ]) {
+            try {
+                const p = execFileSync('which', [command], {
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'ignore'],
+                }).trim();
+                if (p && fs.existsSync(p)) return p;
+            } catch {}
+        }
+    }
+
     // Final fallback: try legacy macOS Chrome path for backward compatibility
     // (harmless on Windows because fs.existsSync above will fail).
     const legacyMac =
@@ -207,9 +226,76 @@ function ask(q) {
     return new Promise((resolve) =>
         rl.question(q, (ans) => {
             rl.close();
-            resolve(ans);
+            resolve(ans.trim());
         }),
     );
+}
+function askSecret(q) {
+    if (!process.stdin.isTTY) return ask(q);
+    return new Promise((resolve) => {
+        process.stdout.write(q);
+        const onData = (chunk) => {
+            const value = String(chunk);
+            if (value === '\n' || value === '\r') {
+                process.stdin.setRawMode(false);
+                process.stdin.pause();
+                process.stdin.off('data', onData);
+                process.stdout.write('\n');
+                resolve(answer);
+            } else if (value === '\\u0003') {
+                process.exit(130);
+            } else {
+                answer += value.replace(/[\r\n]/g, '');
+            }
+        };
+        let answer = '';
+        process.stdin.resume();
+        process.stdin.setRawMode(true);
+        process.stdin.on('data', onData);
+    });
+}
+async function loginFromConsole(cdp) {
+    // The DeepSeek page is a client-rendered SPA; wait for its form before
+    // attempting to inspect inputs.
+    for (let i = 0; i < 40; i++) {
+        const probe = await cdp.send('Runtime.evaluate', {
+            expression: `document.querySelectorAll('input').length`,
+            returnByValue: true,
+        });
+        if (Number(probe.result.value) >= 2) break;
+        await sleep(250);
+    }
+    const email = process.env.DEEPSEEK_EMAIL || await ask('[auth] DeepSeek email/телефон: ');
+    const password = process.env.DEEPSEEK_PASSWORD || await askSecret('[auth] DeepSeek пароль: ');
+    if (!email || !password) throw new Error('Email/телефон и пароль обязательны');
+    const result = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const fields = [...document.querySelectorAll('input')];
+          const email = fields.find(x => /email|phone|username|телефон/i.test(x.name + ' ' + x.placeholder)) || fields[0];
+          const password = fields.find(x => x.type === 'password') || fields[1];
+          if (!email || !password) return 'LOGIN_FORM_NOT_FOUND';
+          const set = (el, value) => { const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(el, value); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); };
+          set(email, ${JSON.stringify(email)}); set(password, ${JSON.stringify(password)});
+          const button = [...document.querySelectorAll('button')].find(x => /log in|sign in|войти|登录/i.test(x.innerText));
+          if (button) button.click(); else password.form?.requestSubmit();
+          return 'SUBMITTED';
+        })()`,
+        returnByValue: true,
+    });
+    const state = result.result.value;
+    if (state === 'LOGIN_FORM_NOT_FOUND') {
+        const current = await cdp.send('Runtime.evaluate', {
+            expression: 'location.href',
+            returnByValue: true,
+        });
+        if (/sign_in|login/i.test(String(current.result.value || ''))) {
+            throw new Error('Форма входа DeepSeek не найдена на странице sign_in. Проверьте загрузку сайта/селекторы.');
+        }
+        console.log('[auth] Форма входа не найдена. Возможно, аккаунт уже авторизован.');
+    } else {
+        console.log('[auth] Данные введены в браузере и форма отправлена.');
+        console.log('[auth] Если появится CAPTCHA/2FA, завершите её в окне Chromium.');
+    }
 }
 async function fetchJson(u, opts) {
     const r = await fetch(u, opts);
@@ -424,9 +510,7 @@ async function main() {
             `[auth] Starting clean Chrome for Testing profile: ${profileDir}`,
         );
         console.log(`[auth] Browser executable: ${chromePath}`);
-        const chrome = spawn(
-            chromePath,
-            [
+        const chromeArgs = [
                 `--user-data-dir=${profileDir}`,
                 `--remote-debugging-port=${port}`,
                 '--use-mock-keychain',
@@ -438,9 +522,20 @@ async function main() {
                 '--no-first-run',
                 '--no-default-browser-check',
                 '--disable-infobars',
+                ...(process.platform === 'linux' && !process.env.DISPLAY
+                    ? ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage']
+                    : []),
                 url,
-            ],
-            { stdio: 'ignore', detached: true },
+            ];
+        const chrome = spawn(chromePath, chromeArgs, {
+            stdio: ['ignore', 'ignore', 'pipe'],
+            detached: true,
+        });
+        chrome.stderr.on('data', (data) =>
+            process.stderr.write(`[auth] Chromium: ${data}`),
+        );
+        chrome.on('error', (error) =>
+            console.error('[auth] Failed to start Chromium:', error.message),
         );
         chrome.unref();
     }
@@ -452,15 +547,9 @@ async function main() {
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
 
-    console.log(
-        '\n[auth] Chrome открыт. Войди в DeepSeek в ЭТОМ отдельном окне.',
-    );
-    console.log(
-        '[auth] После логина отправь в DeepSeek короткое сообщение, например: ok',
-    );
-    await ask(
-        '[auth] Когда залогинился и отправил тестовое сообщение — нажми ENTER здесь: ',
-    );
+    console.log('\n[auth] Chromium открыт. Выполняю вход из консоли.');
+    await loginFromConsole(cdp);
+    await ask('[auth] После входа и CAPTCHA/2FA отправьте тестовое сообщение в браузере, затем нажмите ENTER здесь: ');
 
     let auth = null;
     for (let i = 0; i < 20; i++) {
@@ -469,7 +558,14 @@ async function main() {
         await sleep(500);
     }
     const { href, cookiesCount, ...persisted } = auth;
-    fs.writeFileSync(outPath, JSON.stringify(persisted, null, 2));
+    if (/sign_in|login/i.test(String(href || '')) || !persisted.token || !persisted.cookie) {
+        throw new Error(
+            `Авторизация не подтверждена: страница=${href || 'unknown'}, ` +
+            `token=${persisted.token ? 'есть' : 'нет'}, cookie=${persisted.cookie ? 'есть' : 'нет'}`,
+        );
+    }
+    fs.writeFileSync(outPath, JSON.stringify(persisted, null, 2), { mode: 0o600 });
+    if (process.platform !== 'win32') fs.chmodSync(outPath, 0o600);
     console.log(`[auth] Saved: ${outPath}`);
     console.log(`[auth] page: ${href || 'unknown'}`);
     console.log(
